@@ -615,6 +615,7 @@ varying vec2 uv;
 uniform sampler2D art,field,fibers,paint,cover;
 uniform vec4 burn; // progress, time, heat, copper tint opacity
 uniform vec2 texel,fieldSize;
+
 float grain(vec2 v){return texture2D(fibers,(v+.5)/64.).r;}
 float decodeTau(vec2 p){
   vec2 rg=texture2D(field,p).rg;
@@ -663,118 +664,147 @@ float fbm(vec2 p){
 vec3 sampleCover(vec2 p,float time,float heat){
   vec2 cuv=vec2(p.x,clamp(p.y*.828,0.,1.));
   vec3 c=texture2D(cover,cuv).rgb*vec3(1.10,1.07,1.04);
-  // Subtle alive ember breathing in the bottom molten cracks.
   float crack=smoothstep(.26,.62,c.r-c.b*1.45)*smoothstep(.35,.78,c.r);
   float pulse=.90+.22*sin(time*2.6+p.x*11.)+.18*heat;
   return c+c*crack*(pulse-1.)*.85;
 }
+
 void main(){
- float p=burn.x, time=burn.y, heat=burn.z;
- vec3 photo=texture2D(art,uv).rgb;
- if(p>=1.){gl_FragColor=vec4(photo,1.);return;}
- vec3 paper=sampleCover(uv,time,heat);
- if(p<=0.){gl_FragColor=vec4(paper,1.);return;}
- vec4 ink=texture2D(paint,uv);
- float tau=sampleTau(uv);
- photo=mix(photo,vec3(.47,.21,.14),burn.w*(1.-smoothstep(.345,.355,tau)));
+  float p=burn.x, time=burn.y, heat=burn.z;
+  vec3 photo=texture2D(art,uv).rgb;
+  if(p>=1.){gl_FragColor=vec4(photo,1.);return;}
+  vec3 paper=sampleCover(uv,time,heat);
+  if(p<=0.){gl_FragColor=vec4(paper,1.);return;}
 
- // Dynamic domain-warped FBM paper tear edge that breathes gently over time.
- float s1To2=smoothstep(.355,.48,p);
- float s2To3=smoothstep(.685,.78,p);
- vec2 eq=vec2(uv.x*12.,uv.y*15.-time*.55);
- float edgeTurb=fbm(eq+fbm(eq*1.65-vec2(0.,time*.38))*1.35);
- float edgeBand=smoothstep(.080,0.,abs(tau-p));
- float d=tau-p+(edgeTurb-.48)*.009*(.45+.55*heat)*edgeBand;
- float nNear=nearMinTau(uv,mix(2.2,2.8,s1To2))-p+(edgeTurb-.48)*.006*edgeBand;
- float nFar=nearMinTau(uv,mix(5.5,8.0,s1To2))-p;
+  vec4 ink=texture2D(paint,uv);
+  float tau=sampleTau(uv);
+  photo=mix(photo,vec3(.47,.21,.14),burn.w*(1.-smoothstep(.345,.355,tau)));
 
- // Authentic thermal paper progression: heat-toasted umber -> charred carbon crust -> glowing crack veins.
- float scorchZone=smoothstep(mix(.044,.068,s1To2),.003,min(d,nFar));
- float charZone=smoothstep(mix(.011,.018,s1To2),-.0015,min(d,nNear));
- vec3 toasted=paper*mix(vec3(1.),vec3(.46,.20,.10),scorchZone*.84);
- vec3 charredPaper=mix(toasted,toasted*.09,charZone*.95);
- float crustNoise=fbm(uv*vec2(46.,64.)+vec2(edgeTurb*1.4,-time*.14));
- float emberVeins=smoothstep(.60,.86,crustNoise)*charZone*smoothstep(.022,.0,d)*(.55+.45*heat);
- charredPaper+=vec3(.95,.26,.03)*emberVeins*1.15;
+  float s1To2=smoothstep(.355,.48,p);
+  float s2To3=smoothstep(.685,.78,p);
 
- // Incandescent edge gradient directly on the burning paper cut: White -> Yellow -> Orange.
- float rim=smoothstep(-.0022,.0011,d)*(1.-smoothstep(.0012,mix(.006,.009,s1To2),min(d,nNear*.75)));
- float hotCore=smoothstep(-.0016,.0007,d)*(1.-smoothstep(.0005,mix(.0024,.0034,s1To2),min(d,nNear*.6)));
- vec3 edgeGlow=mix(vec3(.88,.22,.02),vec3(1.,.90,.55),hotCore)*(.65+.45*heat);
- vec3 paperLit=charredPaper+edgeGlow*rim*mix(.64,.92,s1To2);
+  // 1. 保持平滑顺畅的撕裂边缘，不改坏边界采样
+  vec2 eq=vec2(uv.x*11.,uv.y*14.-time*.52);
+  float edgeTurb=fbm(eq+fbm(eq*1.6-vec2(0.,time*.35))*1.3);
+  float edgeBand=smoothstep(.080,0.,abs(tau-p));
+  float d=tau-p+(edgeTurb-.48)*.009*(.45+.55*heat)*edgeBand;
+  float nNear=nearMinTau(uv,mix(2.2,2.8,s1To2))-p+(edgeTurb-.48)*.006*edgeBand;
+  float nFar=nearMinTau(uv,mix(5.2,7.6,s1To2))-p;
 
- float mask=smoothstep(-.002,.0016,d);
- vec3 base=mix(photo,paperLit,mask);
- float stroke=smoothstep(-.022,-.004,d)*(1.-smoothstep(.0006,.007,d));
- float load=.14+.46*ink.a;
- base=mix(base,ink.rgb,stroke*load);
+  // 缓动的火势呼吸调制（保底 0.48，绝不熄火，打破死板均匀的白边）
+  float edgeBreath=.48+.52*fbm(vec2(uv.x*4.4+time*.22,uv.y*4.4-time*.36));
 
- // Full-resolution GPU FBM fire tongues: compact subtle embers in Stage 1, calm fluid blaze in Stage 2+.
- float edgeGate=smoothstep(0.,.022,p)*(1.-smoothstep(.95,1.,p));
- float riseMax=(mix(.042,.076,s1To2)+.018*s2To3+mix(.008,.016,s1To2)*heat)*edgeGate;
- vec2 warpQ=vec2(uv.x*7.5,uv.y*5.2-time*.95);
- float wX=(fbm(warpQ+vec2(2.1,5.3))-.48)*.020;
- float hAbove=2.;
- if(d>-.006&&edgeGate>.01){
-   if(d<=.0015){
-     hAbove=0.;
-   }else{
-     float fLo=0., fHi=1.;
-     bool hit=false;
-     for(int k=1;k<=22;k++){
-       float f=float(k)/22.;
-       vec2 sp=uv-vec2(wX*f*f,riseMax*f);
-       float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
-       if(td<.0015&&!hit){fHi=f;hit=true;}
-       else if(!hit){fLo=f;}
-     }
-     if(hit){
-       for(int b=0;b<4;b++){
-         float fMid=.5*(fLo+fHi);
-         vec2 sp=uv-vec2(wX*fMid*fMid,riseMax*fMid);
-         float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
-         if(td<.0015)fHi=fMid; else fLo=fMid;
-       }
-       hAbove=.5*(fLo+fHi);
-     }
-   }
- }
- if(hAbove<=1.0&&edgeGate>.01){
-   float z=clamp(hAbove,0.,1.);
-   vec2 fCoord=vec2(uv.x*13.5-wX*16.*z,uv.y*9.5-time*2.05);
-   float warp=fbm(fCoord*.85+vec2(0.,-time*.78));
-   float f1=fbm(fCoord+vec2((warp-.5)*1.7,-time*1.4));
-   float f2=fbm(fCoord*2.25+vec2(f1*1.8,-time*1.85));
-   float fine=vnoise(fCoord*6.0-vec2(f2*2.0,time*2.0));
-   // Individual sculpted licking tongues with open dark gaps between flames
-   float fuel=(.16+.82*f1+.36*(f2-.48))*(1.-.22*fine)-z*(.94+.38*(1.-f1));
-   float tongue=smoothstep(.04,.34,fuel)*(1.-smoothstep(.72,1.,z));
-   float coreFil=smoothstep(.26,.62,fuel)*smoothstep(.46,0.,z);
-   float baseHeat=smoothstep(.085,0.,z)*(.55+.45*f2);
-   float temp=clamp(baseHeat*.76+coreFil*.54+tongue*.34,0.,1.);
+  // 2. 紧实干脆的烤褐 -> 焦黑碳化壳 -> 暗红余烬裂脉
+  float scorchZone=smoothstep(mix(.046,.064,s1To2),.002,min(d,nFar));
+  float charZone=smoothstep(mix(.013,.019,s1To2),-.0012,min(d,nNear));
+  vec3 toasted=paper*mix(vec3(1.),vec3(.42,.16,.08),scorchZone*.86);
+  vec3 charredPaper=mix(toasted,toasted*.07,charZone*.95);
+  float crustNoise=fbm(uv*vec2(44.,60.)+vec2(edgeTurb*1.2,-time*.12));
+  float emberVeins=smoothstep(.56,.84,crustNoise)*charZone*smoothstep(.024,0.,d)*(.55+.45*heat)*edgeBreath;
+  charredPaper+=vec3(1.,.28,.03)*emberVeins*1.25;
 
-   // Realistic blackbody thermal gradient: Deep Crimson -> Fiery Orange -> Bright Yellow -> White-hot filament.
-   vec3 cCrimson=vec3(.58,.07,.01);
-   vec3 cOrange=vec3(.98,.32,.02);
-   vec3 cYellow=vec3(1.,.80,.18);
-   vec3 cWhite=vec3(1.,.96,.78);
-   vec3 fireCol=mix(cCrimson,cOrange,smoothstep(.04,.36,temp));
-   fireCol=mix(fireCol,cYellow,smoothstep(.36,.70,temp));
-   fireCol=mix(fireCol,cWhite,smoothstep(.70,.95,temp));
+  // 边缘余烬高光：随火势呼吸起伏，只在旺火点飙到炽白，其余位置呈滚烫橘红
+  float rim=smoothstep(-.0022,.0010,d)*(1.-smoothstep(.0010,mix(.0062,.0092,s1To2),min(d,nNear*.78)));
+  float hotCore=smoothstep(-.0014,.0006,d)*(1.-smoothstep(.0005,.0025,min(d,nNear*.6)));
+  vec3 edgeGlow=mix(vec3(.88,.18,.01),vec3(1.,.86,.45),hotCore*smoothstep(.52,.94,edgeBreath));
+  vec3 paperLit=charredPaper+edgeGlow*rim*(.52+.56*edgeBreath)*(.68+.36*heat);
 
-   // Crisp floating micro-embers caught in the updraft.
-   float emberSpec=smoothstep(.88,.97,fine)*smoothstep(.08,.45,tongue)*(1.-z*.45);
-   fireCol+=vec3(1.,.84,.42)*emberSpec*.9;
+  float mask=smoothstep(-.0018,.0014,d);
+  vec3 base=mix(photo,paperLit,mask);
+  float stroke=smoothstep(-.020,-.004,d)*(1.-smoothstep(.0006,.0065,d));
+  base=mix(base,ink.rgb,stroke*(.14+.42*ink.a));
 
-   float smokeHalo=smoothstep(.06,.45,f1*(1.-z))*(1.-tongue)*.28*edgeGate;
-   base*=1.-smokeHalo;
-   float fireAlpha=clamp(tongue*(.88+.12*heat)*mix(.76,.96,s1To2)*edgeGate,0.,1.);
-   base=mix(base,fireCol,fireAlpha*.88)+fireCol*coreFil*(.22+.16*heat)*mix(.62,1.,s1To2);
- }else if(d<0.&&d>-.018&&edgeGate>.01){
-   float halo=smoothstep(-.018,0.,d)*(.55+.45*edgeTurb)*edgeGate;
-   base+=vec3(.92,.32,.04)*halo*mix(.14,.22,s1To2);
- }
- gl_FragColor=vec4(clamp(base,0.,1.),1.);
+  // 3. 体积感跃动火舌（拉高火苗、降低横向密度，用低频起伏营造高低错落）
+  float edgeGate=smoothstep(0.,.022,p)*(1.-smoothstep(.95,1.,p));
+  float heightMod=.52+.78*fbm(vec2(uv.x*3.6-time*.18,uv.y*2.2-time*.42));
+  float riseMax=(mix(.088,.112,s1To2)+.018*s2To3+.022*heat)*heightMod*edgeGate;
+  float sway=(fbm(vec2(uv.x*4.2,uv.y*3.4-time*1.15))-.48)*.032;
+
+  float hAbove=2.;
+  if(d>-.005&&edgeGate>.01){
+    if(d<=.0015){
+      hAbove=0.;
+    }else{
+      float fLo=0., fHi=1.;
+      bool hit=false;
+      for(int k=1;k<=22;k++){
+        float f=float(k)/22.;
+        vec2 sp=uv-vec2(sway*f*f,riseMax*f);
+        float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
+        if(td<.0015&&!hit){fHi=f;hit=true;}
+        else if(!hit){fLo=f;}
+      }
+      if(hit){
+        for(int b=0;b<4;b++){
+          float fMid=.5*(fLo+fHi);
+          vec2 sp=uv-vec2(sway*fMid*fMid,riseMax*fMid);
+          float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
+          if(td<.0015)fHi=fMid; else fLo=fMid;
+        }
+        hAbove=.5*(fLo+fHi);
+      }
+    }
+  }
+
+  // 已揭开海报侧：极窄的一丝纸边微投影 + 柔和暖橙火光溢出（不发脏）
+  if(d<0.&&d>-.028&&edgeGate>.01){
+    float lipShadow=smoothstep(-.0042,0.,d)*.24*edgeGate;
+    base*=1.-lipShadow;
+    float halo=pow(smoothstep(-.028,0.,d),1.6)*(.55+.45*edgeBreath)*edgeGate;
+    base+=vec3(.98,.36,.06)*halo*.24;
+  }
+
+  if(hAbove<=1.0&&edgeGate>.01){
+    float z=clamp(hAbove,0.,1.);
+    // 随高度非线性卷曲，彻底干掉竖直拉丝感
+    float curl=(fbm(vec2(uv.x*5.0,uv.y*4.4-time*1.85))-.5)*(.18+.56*z*z);
+    vec2 fCoord=vec2(uv.x*6.8+curl*2.2,uv.y*5.4-time*2.35);
+    float warp=fbm(fCoord*.95+vec2(0.,-time*.95));
+    float f1=fbm(fCoord+vec2((warp-.5)*1.85,-time*1.35));
+    float f2=fbm(fCoord*2.15+vec2((f1-.5)*2.1,-time*2.05));
+    float fine=vnoise(fCoord*5.2-vec2(f2*1.8,time*2.6));
+
+    // 雕刻出宽窄错落、顶部收尖并偶尔断离飘散的独立火舌
+    float shape=f1*.72+f2*.38+(fine-.5)*.16;
+    float taper=pow(z,.82)*(1.02+.35*(1.-f1));
+    float fuel=shape-taper+.18*(1.-z);
+
+    float outerFlame=smoothstep(-.02,.26,fuel)*(1.-smoothstep(.68,1.,z));
+    float midFlame=smoothstep(.14,.44,fuel)*(1.-smoothstep(.48,.88,z));
+    float innerCore=smoothstep(.30,.62,fuel)*smoothstep(.52,0.,z);
+    float tipWisp=smoothstep(.58,.82,f2*f1*2.1)*smoothstep(.25,.62,z)*(1.-smoothstep(.68,.98,z));
+
+    float edgeFeather=smoothstep(-.005,.0012,d);
+    float density=clamp(outerFlame*.85+tipWisp*.45,0.,1.)*edgeFeather*edgeGate;
+
+    // 黑体辐射色阶：通透深红 -> 炽橙 -> 亮金 -> 炽白内核
+    float temp=clamp(outerFlame*.32+midFlame*.48+innerCore*.52+(1.-z)*.22*f2,0.,1.);
+    vec3 cCrimson=vec3(.72,.08,.01);
+    vec3 cOrange =vec3(1.0,.34,.03);
+    vec3 cGold   =vec3(1.0,.78,.18);
+    vec3 cWhite  =vec3(1.0,.96,.80);
+    vec3 fireCol=mix(cCrimson,cOrange,smoothstep(.05,.36,temp));
+    fireCol=mix(fireCol,cGold,smoothstep(.36,.72,temp));
+    fireCol=mix(fireCol,cWhite,smoothstep(.72,.96,temp));
+
+    float emberSpec=smoothstep(.87,.96,fine)*smoothstep(.05,.40,outerFlame)*(1.-z*.35);
+    fireCol+=vec3(1.,.86,.46)*emberSpec*.85;
+
+    // 先压一层淡淡的上升热烟，把红纸背景衬出对比度
+    float smoke=smoothstep(.12,.58,f1)*smoothstep(0.,.30,z)*(1.-z)*(1.-midFlame*.8)*.34*edgeFeather*edgeGate;
+    base*=1.-smoke;
+
+    // 火光照亮周围红纸肌理的暖光漫反射
+    float warmSpill=(1.-z)*(1.-z)*(.35+.65*f1)*.26*edgeFeather*edgeGate;
+    base+=vec3(.95,.28,.04)*warmSpill*mask;
+
+    // 光学滤色（Screen）+ 炽热内核叠加：透亮自然，不再像不透明橙色贴纸
+    vec3 flameEmit=fireCol*density*(.84+.22*heat);
+    vec3 screened=1.-(1.-base)*(1.-clamp(flameEmit,0.,1.));
+    base=mix(base,screened,clamp(density*1.12,0.,1.))+fireCol*innerCore*edgeFeather*(.24+.18*heat)*edgeGate;
+  }
+
+  gl_FragColor=vec4(clamp(base,0.,1.),1.);
 }`;
 function fallback(){
   scene.hidden=true;ash.hidden=false;gl=null;
@@ -1247,7 +1277,7 @@ function loop(now){
     const f=Math.min(1,Math.max(0,(now-began)/activeDuration));
     progress=f===1?goal:from+(goal-from)*stageEase(f,flight?flight.stage:seen.size);
   }
-  const fireRate=(progress>.355&&progress<=.69)||(seen.size===2&&progress===goal)?.36:.68;
+  const fireRate=active?1.05:.78;
   if(!reduceMotion.matches)fireClock+=dt*fireRate;
   const restGlow=gl&&!reduceMotion.matches&&progress<1&&now-lastScenePaint>=40;
   if(needsPaint||restGlow||(active&&(gl||now-lastSoftwarePaint>=32||progress===goal))){
