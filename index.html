@@ -509,6 +509,7 @@ function prepareBrush(image){
   const trailTau=new Float32Array(total);
   const spreadDist=new Float32Array(total);
   const pixelStage=new Uint8Array(total);
+  const edgeField=new Float32Array(total);
   const maxWeightedDist=[0,0,0,0];
 
   // Pre-sample representative bird trajectories as continuous segments for seamless flame wakes.
@@ -551,7 +552,7 @@ function prepareBrush(image){
     const wy=fbm2(u*3.8+7.9,v*5.2+6.1)-.5;
     const nu=u+wx*.17, nv=v+wy*.19;
     const paperGrain=fbm2(nu*6.2+3.1,nv*8.6+5.4);
-    const fineDetail=fbm2(nu*17.5+1.1,nv*23.5+8.3)-.5;
+    const fineDetail=fbm2(nu*11.+1.1,nv*14.5+8.3)-.5;
     const grain2=fbm2(nu*5.5+14.2,nv*7.4+9.7);
 
     const inS1=v<=fronts[x][0]+(paperGrain-.5)*.08+fineDetail*.032;
@@ -559,11 +560,13 @@ function prepareBrush(image){
     const st=inS1?1:inS2?2:3;
     pixelStage[idx]=st;
 
-    // Closest continuous bird flame segment in this stage.
-    let bestScore=1e9, bestTrail=.05, bestDist=1;
+    // Smoothly blend top-2 bird flame wakes so Voronoi boundaries never create step cliffs.
+    let bestScore=1e9, bestTrail=.05, bestDist=1, bestBird=-1;
+    let secScore=1e9, secTrail=.05, secDist=1;
     const curves=birdCurves[st];
     for(let bi=0;bi<curves.length;bi++){
       const pts=curves[bi];
+      let bMinScore=1e9, bTrail=.05, bDist=1;
       for(let k=0;k<pts.length-1;k++){
         const a=pts[k], p=pts[k+1];
         const sx=p.u-a.u, sy=p.v-a.v, l2=sx*sx+sy*sy||1e-6;
@@ -573,12 +576,19 @@ function prepareBrush(image){
         const d=Math.hypot(dx,dyEff);
         const tauP=a.tau+(p.tau-a.tau)*proj;
         const score=tauP*.26+d;
-        if(score<bestScore){
-          bestScore=score;
-          bestTrail=tauP;
-          bestDist=d;
-        }
+        if(score<bMinScore){bMinScore=score;bTrail=tauP;bDist=d;}
       }
+      if(bMinScore<bestScore){
+        secScore=bestScore;secTrail=bestTrail;secDist=bestDist;
+        bestScore=bMinScore;bestTrail=bTrail;bestDist=bDist;bestBird=bi;
+      }else if(bMinScore<secScore){
+        secScore=bMinScore;secTrail=bTrail;secDist=bDist;
+      }
+    }
+    if(secScore<1e8){
+      const w2=.5*(1-smooth(0,.038,secScore-bestScore));
+      bestTrail=bestTrail*(1-w2)+secTrail*w2;
+      bestDist=bestDist*(1-w2)+secDist*w2;
     }
     // Slight ragged pocket variation along the wake itself so ignition tears open organically.
     const trailPocket=clamp01(bestTrail+fineDetail*.052*(1-.35*bestTrail));
@@ -594,13 +604,25 @@ function prepareBrush(image){
   }
 
   for(let idx=0;idx<total;idx++){
-    const st=pixelStage[idx],i=idx*4;
+    const st=pixelStage[idx];
     const base=heights[st-1], span=heights[st]-base;
     const tt=trailTau[idx], headroom=Math.max(.08,.985-tt);
     const normDist=clamp01(spreadDist[idx]/((maxWeightedDist[st]||1)*headroom));
     const localTau=clamp01(tt+(.985-tt)*Math.pow(normDist,st===3?.78:.90));
-    const edge=base+span*localTau;
-    const bits=Math.round(clamp01(edge)*65535);
+    edgeField[idx]=base+span*localTau;
+  }
+  // 8-neighbor isotropic anti-aliasing on same-stage grid transitions before 16-bit quantization.
+  for(let y=0;y<fieldH;y++)for(let x=0;x<fieldW;x++){
+    const idx=y*fieldW+x, st=pixelStage[idx], i=idx*4;
+    let sum=edgeField[idx]*1.8, wSum=1.8;
+    for(const [dx,dy,wt] of [[-1,0,1],[1,0,1],[0,-1,1],[0,1,1],[-1,-1,.7],[1,-1,.7],[-1,1,.7],[1,1,.7]]){
+      const nx=x+dx, ny=y+dy;
+      if(nx>=0&&nx<fieldW&&ny>=0&&ny<fieldH){
+        const nIdx=ny*fieldW+nx;
+        if(pixelStage[nIdx]===st){sum+=edgeField[nIdx]*wt;wSum+=wt;}
+      }
+    }
+    const bits=Math.round(clamp01(sum/wSum)*65535);
     arrivalPixels[i]=bits>>8;arrivalPixels[i+1]=bits&255;arrivalPixels[i+3]=255;
   }
 }
@@ -634,11 +656,21 @@ float sampleTau(vec2 p){
 }
 float nearMinTau(vec2 p,float r){
   vec2 o=texel*r;
+  vec2 d=o*.7071;
   float m=sampleTau(p+vec2(o.x,0.));
   m=min(m,sampleTau(p-vec2(o.x,0.)));
   m=min(m,sampleTau(p+vec2(0.,o.y)));
   m=min(m,sampleTau(p-vec2(0.,o.y)));
+  m=min(m,sampleTau(p+d));
+  m=min(m,sampleTau(p-d));
+  m=min(m,sampleTau(p+vec2(d.x,-d.y)));
+  m=min(m,sampleTau(p+vec2(-d.x,d.y)));
   return m;
+}
+float tauGradLen(vec2 p){
+  float dx=(sampleTau(p+vec2(texel.x,0.))-sampleTau(p-vec2(texel.x,0.)))/(2.*texel.x);
+  float dy=(sampleTau(p+vec2(0.,texel.y))-sampleTau(p-vec2(0.,texel.y)))/(2.*texel.y);
+  return clamp(length(vec2(dx,dy)),.80,4.5);
 }
 float hash21(vec2 p){
   p=fract(p*vec2(123.34,456.21));
@@ -683,99 +715,92 @@ void main(){
   float s1To2=smoothstep(.355,.48,p);
   float s2To3=smoothstep(.685,.78,p);
 
-  // 1. 保持平滑顺畅的撕裂边缘，不改坏边界采样
-  vec2 eq=vec2(uv.x*11.,uv.y*14.-time*.52);
-  float edgeTurb=fbm(eq+fbm(eq*1.6-vec2(0.,time*.35))*1.3);
+  // 1. 平滑无折叠的纸张撕裂边缘 + 随梯度自适应的像素抗锯齿羽化半径 aa
+  vec2 eq=vec2(uv.x*8.5,uv.y*10.5-time*.46);
+  float edgeTurb=fbm(eq+fbm(eq*1.25-vec2(0.,time*.30))*.55);
   float edgeBand=smoothstep(.080,0.,abs(tau-p));
-  float d=tau-p+(edgeTurb-.48)*.009*(.45+.55*heat)*edgeBand;
-  float nNear=nearMinTau(uv,mix(2.2,2.8,s1To2))-p+(edgeTurb-.48)*.006*edgeBand;
+  float d=tau-p+(edgeTurb-.48)*.008*(.45+.55*heat)*edgeBand;
+  float nNear=nearMinTau(uv,mix(2.2,2.8,s1To2))-p+(edgeTurb-.48)*.005*edgeBand;
   float nFar=nearMinTau(uv,mix(5.2,7.6,s1To2))-p;
+  float aa=.0026*tauGradLen(uv);
 
   // 缓动的火势呼吸调制（保底 0.48，绝不熄火，打破死板均匀的白边）
   float edgeBreath=.48+.52*fbm(vec2(uv.x*4.4+time*.22,uv.y*4.4-time*.36));
 
   // 2. 紧实干脆的烤褐 -> 焦黑碳化壳 -> 暗红余烬裂脉
-  float scorchZone=smoothstep(mix(.046,.064,s1To2),.002,min(d,nFar));
-  float charZone=smoothstep(mix(.013,.019,s1To2),-.0012,min(d,nNear));
+  float scorchZone=smoothstep(mix(.044,.064,s1To2),.0025,min(d,nFar));
+  float charZone=smoothstep(mix(.013,.019,s1To2),-.0015,min(d,nNear));
   vec3 toasted=paper*mix(vec3(1.),vec3(.42,.16,.08),scorchZone*.86);
   vec3 charredPaper=mix(toasted,toasted*.07,charZone*.95);
   float crustNoise=fbm(uv*vec2(44.,60.)+vec2(edgeTurb*1.2,-time*.12));
   float emberVeins=smoothstep(.56,.84,crustNoise)*charZone*smoothstep(.024,0.,d)*(.55+.45*heat)*edgeBreath;
   charredPaper+=vec3(1.,.28,.03)*emberVeins*1.25;
 
-  // 边缘余烬高光：随火势呼吸起伏，只在旺火点飙到炽白，其余位置呈滚烫橘红
-  float rim=smoothstep(-.0022,.0010,d)*(1.-smoothstep(.0010,mix(.0062,.0092,s1To2),min(d,nNear*.78)));
-  float hotCore=smoothstep(-.0014,.0006,d)*(1.-smoothstep(.0005,.0025,min(d,nNear*.6)));
-  vec3 edgeGlow=mix(vec3(.88,.18,.01),vec3(1.,.86,.45),hotCore*smoothstep(.52,.94,edgeBreath));
-  vec3 paperLit=charredPaper+edgeGlow*rim*(.52+.56*edgeBreath)*(.68+.36*heat);
+  // 边缘余烬高光：随梯度自适应 aa 羽化，斜边/陡边恒定 2~3px 柔滑无像素锯齿
+  float rim=smoothstep(-aa*1.25,aa*.75,d)*(1.-smoothstep(aa*.55,mix(.0060,.0096,s1To2)+aa,min(d,nNear*.82)));
+  float hotCore=smoothstep(-aa*.95,aa*.55,d)*(1.-smoothstep(aa*.35,mix(.0024,.0036,s1To2)+aa*.55,d));
+  vec3 edgeGlow=mix(vec3(.88,.18,.01),vec3(1.,.86,.45),hotCore*smoothstep(.52,.94,edgeBreath)*mix(.65,1.,s1To2));
+  vec3 paperLit=charredPaper+edgeGlow*rim*(.52+.56*edgeBreath)*(.68+.36*heat)*mix(.76,1.,s1To2);
 
-  float mask=smoothstep(-.0018,.0014,d);
+  float mask=smoothstep(-aa,aa,d);
   vec3 base=mix(photo,paperLit,mask);
-  float stroke=smoothstep(-.020,-.004,d)*(1.-smoothstep(.0006,.0065,d));
+  float stroke=smoothstep(-.020,-.004,d)*(1.-smoothstep(.0008,.0065+aa*.5,d));
   base=mix(base,ink.rgb,stroke*(.14+.42*ink.a));
 
-  // 3. 体积感跃动火舌（拉高火苗、降低横向密度，用低频起伏营造高低错落）
+  // 3. 均匀超采样覆盖率积分（消除多层平行色阶台阶），结合像素梯度顺滑衔接
   float edgeGate=smoothstep(0.,.022,p)*(1.-smoothstep(.95,1.,p));
-  float heightMod=.52+.78*fbm(vec2(uv.x*3.6-time*.18,uv.y*2.2-time*.42));
-  float riseMax=(mix(.088,.112,s1To2)+.018*s2To3+.022*heat)*heightMod*edgeGate;
-  float sway=(fbm(vec2(uv.x*4.2,uv.y*3.4-time*1.15))-.48)*.032;
+  float heightMod=mix(.58,1.22,fbm(vec2(uv.x*3.6-time*.18,uv.y*2.2-time*.42)));
+  float riseMax=(mix(.045,.108,s1To2)+.018*s2To3+mix(.008,.022,s1To2)*heat)*edgeGate;
+  float sway=(fbm(vec2(uv.x*4.2,uv.y*3.4-time*1.15))-.48)*mix(.018,.032,s1To2);
 
-  float hAbove=2.;
-  if(d>-.005&&edgeGate>.01){
-    if(d<=.0015){
-      hAbove=0.;
-    }else{
-      float fLo=0., fHi=1.;
-      bool hit=false;
-      for(int k=1;k<=22;k++){
-        float f=float(k)/22.;
-        vec2 sp=uv-vec2(sway*f*f,riseMax*f);
-        float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
-        if(td<.0015&&!hit){fHi=f;hit=true;}
-        else if(!hit){fLo=f;}
-      }
-      if(hit){
-        for(int b=0;b<4;b++){
-          float fMid=.5*(fLo+fHi);
-          vec2 sp=uv-vec2(sway*fMid*fMid,riseMax*fMid);
-          float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
-          if(td<.0015)fHi=fMid; else fLo=fMid;
-        }
-        hAbove=.5*(fLo+fHi);
-      }
+  float hAbove=2., flameCov=0.;
+  if(d>-.006-aa&&edgeGate>.01){
+    float sumW=0.;
+    float kern=max(.0075,riseMax/22.);
+    for(int k=0;k<32;k++){
+      float f=float(k)/31.;
+      vec2 sp=uv-vec2(sway*f*f,riseMax*f);
+      float td=sampleTau(vec2(clamp(sp.x,.001,.999),clamp(sp.y,.001,.999)))-p;
+      sumW+=smoothstep(kern,-kern,td);
+    }
+    float burnedCov=sumW/32.;
+    if(burnedCov>.015){
+      float baseLock=smoothstep(.010+aa,-.001,d);
+      hAbove=mix(1.-burnedCov,0.,baseLock*.80);
+      flameCov=smoothstep(.02,.22,burnedCov);
     }
   }
 
-  // 已揭开海报侧：极窄的一丝纸边微投影 + 柔和暖橙火光溢出（不发脏）
+  // 已揭开海报侧：极窄的一丝纸边微投影 + 柔和暖橙火光溢出
   if(d<0.&&d>-.028&&edgeGate>.01){
-    float lipShadow=smoothstep(-.0042,0.,d)*.24*edgeGate;
+    float lipShadow=smoothstep(-.0048,0.,d)*.24*edgeGate;
     base*=1.-lipShadow;
-    float halo=pow(smoothstep(-.028,0.,d),1.6)*(.55+.45*edgeBreath)*edgeGate;
+    float halo=pow(smoothstep(-.028,0.,d),1.6)*(.55+.45*edgeBreath)*edgeGate*mix(.70,1.,s1To2);
     base+=vec3(.98,.36,.06)*halo*.24;
   }
 
-  if(hAbove<=1.0&&edgeGate>.01){
-    float z=clamp(hAbove,0.,1.);
+  if(hAbove<=1.0&&flameCov>.01&&edgeGate>.01){
+    float z=clamp(hAbove/heightMod,0.,1.);
     // 随高度非线性卷曲，彻底干掉竖直拉丝感
-    float curl=(fbm(vec2(uv.x*5.0,uv.y*4.4-time*1.85))-.5)*(.18+.56*z*z);
+    float curl=(fbm(vec2(uv.x*5.0,uv.y*4.4-time*1.85))-.5)*(.16+.52*z*z);
     vec2 fCoord=vec2(uv.x*6.8+curl*2.2,uv.y*5.4-time*2.35);
     float warp=fbm(fCoord*.95+vec2(0.,-time*.95));
     float f1=fbm(fCoord+vec2((warp-.5)*1.85,-time*1.35));
     float f2=fbm(fCoord*2.15+vec2((f1-.5)*2.1,-time*2.05));
-    float fine=vnoise(fCoord*5.2-vec2(f2*1.8,time*2.6));
+    float fine=vnoise(fCoord*4.4-vec2(f2*1.6,time*2.4));
 
-    // 雕刻出宽窄错落、顶部收尖并偶尔断离飘散的独立火舌
-    float shape=f1*.72+f2*.38+(fine-.5)*.16;
+    // 雕刻出宽窄错落、顶部收尖并偶尔断离飘散的独立火舌（第一阶段压小丰满度）
+    float shape=f1*.72+f2*.38+(fine-.5)*.14;
     float taper=pow(z,.82)*(1.02+.35*(1.-f1));
-    float fuel=shape-taper+.18*(1.-z);
+    float fuel=shape-taper+mix(.09,.18,s1To2)*(1.-z);
 
-    float outerFlame=smoothstep(-.02,.26,fuel)*(1.-smoothstep(.68,1.,z));
-    float midFlame=smoothstep(.14,.44,fuel)*(1.-smoothstep(.48,.88,z));
-    float innerCore=smoothstep(.30,.62,fuel)*smoothstep(.52,0.,z);
-    float tipWisp=smoothstep(.58,.82,f2*f1*2.1)*smoothstep(.25,.62,z)*(1.-smoothstep(.68,.98,z));
+    float outerFlame=smoothstep(-.03,.28,fuel)*(1.-smoothstep(.66,1.,z));
+    float midFlame=smoothstep(.14,.44,fuel)*(1.-smoothstep(.46,.88,z));
+    float innerCore=smoothstep(.30,.62,fuel)*smoothstep(.52,0.,z)*mix(.66,1.,s1To2)*flameCov;
+    float tipWisp=smoothstep(.58,.84,f2*f1*2.1)*smoothstep(.25,.62,z)*(1.-smoothstep(.68,.98,z));
 
-    float edgeFeather=smoothstep(-.005,.0012,d);
-    float density=clamp(outerFlame*.85+tipWisp*.45,0.,1.)*edgeFeather*edgeGate;
+    float edgeFeather=smoothstep(-.005,.0028,d)*flameCov;
+    float density=clamp(outerFlame*.85+tipWisp*.45,0.,1.)*edgeFeather*edgeGate*mix(.76,1.,s1To2);
 
     // 黑体辐射色阶：通透深红 -> 炽橙 -> 亮金 -> 炽白内核
     float temp=clamp(outerFlame*.32+midFlame*.48+innerCore*.52+(1.-z)*.22*f2,0.,1.);
@@ -787,18 +812,18 @@ void main(){
     fireCol=mix(fireCol,cGold,smoothstep(.36,.72,temp));
     fireCol=mix(fireCol,cWhite,smoothstep(.72,.96,temp));
 
-    float emberSpec=smoothstep(.87,.96,fine)*smoothstep(.05,.40,outerFlame)*(1.-z*.35);
+    float emberSpec=smoothstep(.88,.97,fine)*smoothstep(.05,.40,outerFlame)*(1.-z*.35)*mix(.60,1.,s1To2);
     fireCol+=vec3(1.,.86,.46)*emberSpec*.85;
 
     // 先压一层淡淡的上升热烟，把红纸背景衬出对比度
-    float smoke=smoothstep(.12,.58,f1)*smoothstep(0.,.30,z)*(1.-z)*(1.-midFlame*.8)*.34*edgeFeather*edgeGate;
+    float smoke=smoothstep(.12,.58,f1)*smoothstep(0.,.30,z)*(1.-z)*(1.-midFlame*.8)*.32*edgeFeather*edgeGate;
     base*=1.-smoke;
 
     // 火光照亮周围红纸肌理的暖光漫反射
-    float warmSpill=(1.-z)*(1.-z)*(.35+.65*f1)*.26*edgeFeather*edgeGate;
+    float warmSpill=(1.-z)*(1.-z)*(.35+.65*f1)*.26*edgeFeather*edgeGate*mix(.70,1.,s1To2);
     base+=vec3(.95,.28,.04)*warmSpill*mask;
 
-    // 光学滤色（Screen）+ 炽热内核叠加：透亮自然，不再像不透明橙色贴纸
+    // 光学滤色（Screen）+ 炽热内核叠加：透亮自然
     vec3 flameEmit=fireCol*density*(.84+.22*heat);
     vec3 screened=1.-(1.-base)*(1.-clamp(flameEmit,0.,1.));
     base=mix(base,screened,clamp(density*1.12,0.,1.))+fireCol*innerCore*edgeFeather*(.24+.18*heat)*edgeGate;
@@ -870,7 +895,7 @@ function resize(){
   const rect=frame.getBoundingClientRect(), outer=sparks.getBoundingClientRect();
   geometry={w,h,x:rect.left-outer.left,y:rect.top-outer.top,W:outer.width,H:outer.height};
   pixelRatio=Math.min(devicePixelRatio||1,2);
-  const ratio=Math.min(pixelRatio,Math.sqrt(950000/(w*h||1)))*renderScale;
+  const ratio=Math.min(pixelRatio,Math.sqrt(2600000/(w*h||1)))*renderScale;
   for(const c of [scene,ash]){c.width=Math.max(1,Math.round(w*ratio));c.height=Math.max(1,Math.round(h*ratio));}
   sparks.width=Math.round(outer.width*pixelRatio);sparks.height=Math.round(outer.height*pixelRatio);pc.setTransform(pixelRatio,0,0,pixelRatio,0,0);
   needsPaint=true;
